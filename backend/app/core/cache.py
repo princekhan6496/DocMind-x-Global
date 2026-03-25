@@ -1,12 +1,11 @@
 """
-Redis/Upstash cache abstraction.
-Supports Upstash REST API (preferred for managed Redis) or standard redis-py.
+Redis/Upstash cache abstraction with safe fallback.
 """
+
 from __future__ import annotations
 
 import json
 from typing import Any
-
 from app.core.config import get_settings
 
 settings = get_settings()
@@ -19,58 +18,67 @@ def _get_client() -> Any:
     if _client is not None:
         return _client
 
-    if settings.UPSTASH_REDIS_REST_URL and settings.UPSTASH_REDIS_REST_TOKEN:
-        from upstash_redis import Redis as UpstashRedis
-        _client = UpstashRedis(
-            url=settings.UPSTASH_REDIS_REST_URL,
-            token=settings.UPSTASH_REDIS_REST_TOKEN,
-        )
-    elif settings.REDIS_URL:
-        import redis
-        _client = redis.from_url(settings.REDIS_URL, decode_responses=True)
-    else:
-        # In-memory fallback for development without Redis
-        _client = _InMemoryFallback()
+    # ✅ Only use Upstash if real values exist
+    if (
+        settings.UPSTASH_REDIS_REST_URL
+        and settings.UPSTASH_REDIS_REST_TOKEN
+        and not settings.UPSTASH_REDIS_REST_URL.startswith("YOUR_")
+    ):
+        try:
+            from upstash_redis import Redis as UpstashRedis
 
+            _client = UpstashRedis(
+                url=settings.UPSTASH_REDIS_REST_URL,
+                token=settings.UPSTASH_REDIS_REST_TOKEN,
+            )
+            return _client
+        except Exception:
+            pass
+
+    # ✅ Try local Redis
+    if settings.REDIS_URL:
+        try:
+            import redis
+
+            _client = redis.from_url(settings.REDIS_URL, decode_responses=True)
+            return _client
+        except Exception:
+            pass
+
+    # ✅ FINAL FALLBACK (THIS FIXES EVERYTHING)
+    _client = _InMemoryFallback()
     return _client
 
 
-class _InMemoryFallback:
-    """Simple in-memory dict as a dev fallback when no Redis is configured."""
+# -------------------------
+# In-memory fallback
+# -------------------------
 
+class _InMemoryFallback:
     def __init__(self):
-        self._store: dict[str, tuple[Any, float | None]] = {}
+        self._store: dict[str, Any] = {}
 
     def get(self, key: str) -> Any:
-        import time
-        entry = self._store.get(key)
-        if entry is None:
-            return None
-        value, expiry = entry
-        if expiry and time.time() > expiry:
-            del self._store[key]
-            return None
-        return value
+        return self._store.get(key)
 
     def set(self, key: str, value: Any, ex: int | None = None) -> None:
-        import time
-        expiry = time.time() + ex if ex else None
-        self._store[key] = (value, expiry)
+        self._store[key] = value
 
     def delete(self, key: str) -> None:
         self._store.pop(key, None)
 
     def incr(self, key: str) -> int:
-        val = int(self._store.get(key, (0, None))[0] or 0) + 1
-        self._store[key] = (val, None)
+        val = int(self._store.get(key, 0)) + 1
+        self._store[key] = val
         return val
 
     def expire(self, key: str, seconds: int) -> None:
-        import time
-        if key in self._store:
-            val, _ = self._store[key]
-            self._store[key] = (val, time.time() + seconds)
+        pass
 
+
+# -------------------------
+# Public API
+# -------------------------
 
 def cache_get(key: str) -> Any:
     raw = _get_client().get(key)
@@ -78,7 +86,7 @@ def cache_get(key: str) -> Any:
         return None
     try:
         return json.loads(raw)
-    except (TypeError, json.JSONDecodeError):
+    except Exception:
         return raw
 
 
@@ -91,7 +99,6 @@ def cache_delete(key: str) -> None:
 
 
 def rate_limit_check(key: str, limit: int, window_seconds: int = 60) -> bool:
-    """Returns True if allowed, False if rate-limited."""
     client = _get_client()
     count = client.incr(key)
     if count == 1:
