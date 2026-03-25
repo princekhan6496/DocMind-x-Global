@@ -1,12 +1,10 @@
 """
-Processing pipeline orchestrator.
-Runs OCR → Classify → Extract → Tables → Embed → Anomaly → CrossDoc
-in sequence for each document.
+Dynamic Audit Pipeline (LLM-first)
+OCR → LLM Extraction → Store → Anomaly
 """
+
 from __future__ import annotations
-
 import uuid
-
 import structlog
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -23,50 +21,37 @@ async def run_full_pipeline(
     file_bytes: bytes,
     file_ext: str = "pdf",
 ) -> None:
-    """
-    Full async processing pipeline.
-    Each stage updates the document status so the frontend can poll progress.
-    """
     try:
+        # 1. Preprocessing
         await document_service.update_status(db, doc_id, "preprocessing")
         await db.commit()
-        preprocessed_pages = await _run_preprocessing(file_bytes, file_ext)
+        pages = await _run_preprocessing(file_bytes, file_ext)
 
+        # 2. OCR
         await document_service.update_status(db, doc_id, "ocr")
         await db.commit()
-        ocr_result = await _run_ocr(doc_id, preprocessed_pages, db)
+        ocr_result = await _run_ocr(doc_id, pages, db)
 
-        await document_service.update_status(db, doc_id, "classifying")
+        # 3. LLM Extraction (CORE CHANGE 🔥)
+        await document_service.update_status(db, doc_id, "understanding")
         await db.commit()
-        classification = await _run_classification(doc_id, ocr_result, preprocessed_pages)
-        await document_service.save_classification(db, doc_id, classification)
-        await db.commit()
+        structured = await _run_llm_extraction(ocr_result)
 
-        await document_service.update_status(db, doc_id, "extracting")
-        await db.commit()
-        fields = await _run_extraction(doc_id, ocr_result, preprocessed_pages, classification)
-        await document_service.save_fields(db, doc_id, fields)
+        await document_service.save_fields(db, doc_id, structured)
         await db.commit()
 
-        await document_service.update_status(db, doc_id, "tables")
-        await db.commit()
-        tables = await _run_table_pipeline(doc_id, preprocessed_pages, ocr_result)
-        await document_service.save_tables(db, doc_id, tables)
-        await db.commit()
-
-        await document_service.update_status(db, doc_id, "embedding")
-        await db.commit()
-        await _run_embedding(doc_id, ocr_result, fields, tables, db)
-        await db.commit()
-
+        # 4. Anomaly Detection (optional for now)
         await document_service.update_status(db, doc_id, "anomaly")
         await db.commit()
-        anomalies = await _run_anomaly_detection(doc_id, fields, tables, db)
+        anomalies = await _run_anomaly_detection(doc_id, structured, db)
+
         await document_service.save_anomalies(db, doc_id, anomalies)
         await db.commit()
 
+        # DONE
         await document_service.update_status(db, doc_id, "done")
         await db.commit()
+
         log.info("pipeline_complete", doc_id=str(doc_id))
 
     except Exception as e:
@@ -75,6 +60,10 @@ async def run_full_pipeline(
         await db.commit()
         raise
 
+
+# -------------------------
+# SERVICES
+# -------------------------
 
 async def _run_preprocessing(file_bytes: bytes, file_ext: str = "pdf") -> list:
     from app.ml.preprocessing_service import preprocessing_service
@@ -90,6 +79,7 @@ async def _run_ocr(doc_id: uuid.UUID, pages: list, db: AsyncSession):
 
     r = await db.execute(select(Document).where(Document.id == doc_id))
     doc = r.scalar_one_or_none()
+
     if doc:
         doc.ocr_engine = result.engine
         doc.page_count = len(result.pages)
@@ -98,26 +88,23 @@ async def _run_ocr(doc_id: uuid.UUID, pages: list, db: AsyncSession):
     return result
 
 
-async def _run_classification(doc_id, ocr_result, pages):
-    from app.ml.classification_service import classification_service
-    return await classification_service.classify(ocr_result, pages)
+# 🔥 NEW: LLM Extraction
+async def _run_llm_extraction(ocr_result):
+    from app.ml.llm_extraction_service import extract_with_llm
+
+    full_text = "\n".join([p.full_text for p in ocr_result.pages])
+    return await extract_with_llm(full_text)
 
 
-async def _run_extraction(doc_id, ocr_result, pages, classification):
-    from app.ml.extraction_service import extraction_service
-    return await extraction_service.extract(ocr_result, pages, classification.doc_type)
+# 🔥 NEW: Simple anomaly (expand later)
+async def _run_anomaly_detection(doc_id, structured, db):
+    anomalies = []
 
+    if structured.get("amount_paid") and structured.get("amount_sanctioned"):
+        if structured["amount_paid"] > structured["amount_sanctioned"]:
+            anomalies.append({
+                "type": "Overpayment",
+                "doc_id": structured.get("document_id")
+            })
 
-async def _run_table_pipeline(doc_id, pages, ocr_result):
-    from app.ml.table_service import table_service
-    return await table_service.detect_and_parse(pages, ocr_result)
-
-
-async def _run_embedding(doc_id, ocr_result, fields, tables, db):
-    from app.ml.retrieval_service import retrieval_service
-    await retrieval_service.embed_and_index(doc_id, ocr_result, fields, tables, db)
-
-
-async def _run_anomaly_detection(doc_id, fields, tables, db):
-    from app.ml.anomaly_service import anomaly_service
-    return await anomaly_service.detect(doc_id, fields, tables, db)
+    return anomalies
