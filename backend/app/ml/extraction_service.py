@@ -13,20 +13,19 @@ import json
 import structlog
 from typing import List, Dict, Any
 
+from openai import OpenAI
+from app.core.config import settings
 from app.schemas.document import OCRResult
 
 log = structlog.get_logger()
+
+# ✅ Initialize OpenAI client properly
+client = OpenAI(api_key=settings.OPENAI_API_KEY)
 
 
 class ExtractionService:
     """
     LLM-based extraction service.
-
-    Converts raw OCR text into structured audit schema.
-    Handles:
-    - Different formats
-    - Different field names
-    - Multiple languages (Hindi, Marathi, English)
     """
 
     async def extract(
@@ -35,9 +34,6 @@ class ExtractionService:
         pages: list,
         doc_type: str = "unknown",
     ) -> List[Dict[str, Any]]:
-        """
-        Main extraction entry point.
-        """
 
         try:
             llm_result = await self._extract_llm(ocr_result)
@@ -56,7 +52,7 @@ class ExtractionService:
                     "extraction_method": "llm",
                 }
                 for key, value in llm_result.items()
-                if value is not None and value != ""
+                if value not in [None, "", "null"]
             ]
 
         except Exception as e:
@@ -68,31 +64,31 @@ class ExtractionService:
         Core LLM extraction logic.
         """
 
-        import openai
-
-        # Combine OCR text
+        # Combine OCR text safely
         full_text = "\n".join(
-            [page.full_text for page in ocr_result.pages[:5]]
+            [p.full_text for p in ocr_result.pages[:5] if p.full_text]
         )
+
+        # Prevent huge input
+        full_text = full_text[:12000]
 
         prompt = f"""
 You are an AI audit document analyzer used in a municipal corporation.
 
 Your job:
-- Read the document text carefully
-- Understand what type of document it is
-- Extract key financial and audit-related information
-- Map everything into a STANDARD JSON schema
+1. Understand the document
+2. Identify document type
+3. Extract structured financial data
 
 IMPORTANT:
 - Documents may be in ANY format
-- Field names may vary:
+- Field names vary:
     bill no / voucher id / ref no → document_id
     total / net payable / amount → amount_total
-- Handle Hindi, Marathi, English
-- Understand meaning, NOT exact words
+- Support Hindi, Marathi, English
+- Understand meaning, NOT keywords
 
-Return ONLY JSON (no explanation)
+Return ONLY valid JSON.
 
 Schema:
 {{
@@ -111,29 +107,35 @@ Document:
 {full_text}
 """
 
-        response = openai.chat.completions.create(
-            model="gpt-4o",
-            messages=[
-                {"role": "system", "content": "You are a precise audit extraction AI."},
-                {"role": "user", "content": prompt},
-            ],
-            temperature=0,
-        )
+        try:
+            response = client.chat.completions.create(
+                model="gpt-4o",
+                messages=[
+                    {"role": "system", "content": "You are a strict JSON generator."},
+                    {"role": "user", "content": prompt},
+                ],
+                temperature=0,
+            )
 
-        content = response.choices[0].message.content.strip()
+            content = response.choices[0].message.content.strip()
 
-        # 🔥 Safety: clean response
+        except Exception as e:
+            log.error("openai_call_failed", error=str(e))
+            raise
+
+        # ✅ Clean markdown if present
         if content.startswith("```"):
             content = content.replace("```json", "").replace("```", "").strip()
 
+        # ✅ Parse JSON safely
         try:
             parsed = json.loads(content)
-        except Exception as e:
+        except Exception:
             log.error("json_parse_failed", raw_output=content)
-            raise ValueError("LLM returned invalid JSON") from e
+            raise ValueError("Invalid JSON from LLM")
 
         return parsed
 
 
-# Singleton instance
+# Singleton
 extraction_service = ExtractionService()
